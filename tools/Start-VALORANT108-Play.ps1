@@ -1,7 +1,8 @@
-# VALARCHIVE v5.0 - integrated offline launcher with pre-launch pin bypass
-# The pin bypass patcher now LAUNCHES the game itself using CREATE_SUSPENDED,
-# patches .rdata strings before any code runs, then resumes.  This eliminates
-# the race with Vanguard's lazy page decryption that made v1 fail.
+# VALARCHIVE v6.0 - integrated offline launcher with delayed pin bypass (v3)
+# The pin bypass patcher LAUNCHES the game, waits for packman to finish its
+# .rdata integrity checks, THEN patches .rdata before FSslModule reads
+# PinnedPublicKeys.  The patcher stays alive so this launcher can find
+# the game process afterwards.
 #
 #   stage.auth.accounts.riotgames.com -> 127.0.0.1:443  (stage auth bridge)
 #   shared.valarchive.a.pvp.net        -> 127.0.0.2:443  (config endpoint, in backend v4.8)
@@ -54,7 +55,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
           ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw 'Run this from an Administrator PowerShell (it needs to edit the hosts file and patch the game process).' }
 
-Write-Host 'VALARCHIVE v5.0 launcher (pre-launch pin bypass). Pre-flight checks...' -ForegroundColor Cyan
+Write-Host 'VALARCHIVE v6.0 launcher (delayed pin bypass v3). Pre-flight checks...' -ForegroundColor Cyan
 
 # ---- [1] client exe ----
 if (-not (Test-Path -LiteralPath $shipping)) { throw "Archived client not found: $shipping" }
@@ -113,9 +114,9 @@ if (-not (Test-Path -LiteralPath $ue4CACert)) {
 
 # ---- [6] pin bypass script ----
 if (-not $SkipPinBypass) {
-    Write-Host '  [6] pin-bypass.py v2 present?'
+    Write-Host '  [6] pin-bypass.py v3 present?'
     if (-not (Test-Path -LiteralPath $pinBypass)) {
-        throw "Missing $pinBypass. This script creates the game SUSPENDED, patches .rdata, and resumes."
+        throw "Missing $pinBypass. This script launches the game, waits for packman, then patches .rdata."
     }
     Write-Host '      present.'
 } else {
@@ -185,18 +186,22 @@ if ($SkipPinBypass) {
     Write-Host 'Launching archived VALORANT 1.08 (NO pin bypass)...' -ForegroundColor Yellow
     $proc = Start-Process -FilePath $shipping -ArgumentList $gameArgs -WorkingDirectory $GameRoot -PassThru
 } else {
-    # ---- pre-launch pin bypass: patcher creates the process SUSPENDED ----
-    Write-Host 'Launching via pin bypass patcher (CREATE_SUSPENDED -> patch .rdata -> resume)...' -ForegroundColor Green
+    # ---- delayed pin bypass v3: patcher launches game, waits for packman, patches ----
+    Write-Host 'Launching via pin bypass v3 (launch -> wait for packman -> patch .rdata)...' -ForegroundColor Green
     Write-Host ("  -config-endpoint=https://shared.valarchive.a.pvp.net  ->  127.0.0.2:443") -ForegroundColor DarkGray
     Write-Host ("  client log: " + $gameLog) -ForegroundColor DarkGray
     Write-Host ("  patcher log: " + $pinLog) -ForegroundColor DarkGray
 
     # Build the patcher command.  --launch tells it to create the game process.
+    # --patch-delay 5 waits 5s for packman to finish integrity checks.
+    # --keep-alive 10 keeps patcher alive 10s so we can find the game PID.
     # Everything after "--" is forwarded as game arguments.
     $patcherArgs = @(
         '-3.13', ('"' + $pinBypass + '"'),
         '--launch', ('"' + $shipping + '"'),
         '--working-dir', ('"' + $GameRoot + '"'),
+        '--patch-delay', '5',
+        '--keep-alive', '10',
         '--env', ('"SSL_CERT_FILE=' + $trustBundle + '"'),
         '--'
     ) + $gameArgs
@@ -210,43 +215,57 @@ if ($SkipPinBypass) {
 
     if ($pinProc.ExitCode -eq 0) {
         Write-Host ''
-        Write-Host '  >> Pin bypass applied successfully!' -ForegroundColor Green
-        $patchLines = $pinOutput | Where-Object { $_ -match 'PATCHED|SUCCESS|Pin bypass active|patches applied' } | Select-Object -Last 5
+        Write-Host '  >> Pin bypass v3 applied successfully!' -ForegroundColor Green
+        $patchLines = $pinOutput | Where-Object { $_ -match 'PATCHED|SUCCESS|Pin bypass active|patches applied|still alive' } | Select-Object -Last 6
         foreach ($l in $patchLines) { Write-Host ("     $l") -ForegroundColor DarkGreen }
     } else {
         Write-Warning 'Pin bypass patcher FAILED!'
-        $errLines = $pinOutput | Select-Object -Last 8
+        $errLines = $pinOutput | Select-Object -Last 10
         foreach ($l in $errLines) { Write-Warning "  $l" }
         $stderrLines = Get-Content -LiteralPath (Join-Path $logDir 'pin-bypass.stderr.log') -Tail 5 -ErrorAction SilentlyContinue
         foreach ($l in $stderrLines) { Write-Warning "  stderr: $l" }
         Write-Host ''
         Write-Warning 'The game will likely fail at config fetch without the pin bypass.'
-        Write-Warning 'Check the logs and retry.'
+        Write-Warning 'If the game crashed during packman init, try increasing --patch-delay.'
     }
 
-    # The patcher already created and resumed the game process. Find it now.
-    # Give it a moment to appear in the process list.
-    Start-Sleep -Seconds 1
+    # The patcher already launched the game and kept it alive for --keep-alive seconds.
+    # Find the game process now — it should still be running.
     $gamePIDs = Get-ArchivedClient
     if ($gamePIDs.Count -eq 0) {
         # The patcher may have failed to launch the game at all
         if ($pinProc.ExitCode -ne 0) {
             throw 'Pin bypass failed and no game process was created. See pin-bypass.log.'
         }
-        # Wait a bit more
+        # Give WMI a moment to catch up
         Start-Sleep -Seconds 2
         $gamePIDs = Get-ArchivedClient
         if ($gamePIDs.Count -eq 0) {
-            throw 'Game process not found after patcher ran. Check pin-bypass.log.'
+            # Check pin-bypass.log for the PID and try Get-Process directly
+            $pidMatch = $pinOutput | Where-Object { $_ -match 'PID (\d+)' } | Select-Object -Last 1
+            if ($pidMatch -match 'PID (\d+)') {
+                $directPID = [int]$Matches[1]
+                $directProc = Get-Process -Id $directPID -ErrorAction SilentlyContinue
+                if ($directProc -and -not $directProc.HasExited) {
+                    Write-Host "  Found game via PID from patcher log: $directPID" -ForegroundColor DarkGray
+                    $proc = $directProc
+                } else {
+                    throw "Game process (PID $directPID from patcher) has already exited. The game likely crashed after patching. Check pin-bypass.log — if it says 'died immediately after patching', try increasing --patch-delay."
+                }
+            } else {
+                throw 'Game process not found after patcher ran. Check pin-bypass.log.'
+            }
         }
     }
-    $proc = Get-Process -Id $gamePIDs[0].ProcessId -ErrorAction Stop
+    if (-not $proc) {
+        $proc = Get-Process -Id $gamePIDs[0].ProcessId -ErrorAction Stop
+    }
 }
 
 Write-Host ''
 Write-Host 'Game is running. Watch the backend console for /v1/config/na and /session/v1/sessions.' -ForegroundColor Cyan
 if (-not $SkipPinBypass) {
-    Write-Host 'Pin bypass patches were applied before any game code ran.' -ForegroundColor Green
+    Write-Host 'Pin bypass v3: packman integrity check completed, then .rdata patched.' -ForegroundColor Green
 }
 Write-Host 'Close the game window (or press Ctrl+C here) to stop watching.' -ForegroundColor Cyan
 

@@ -44,7 +44,7 @@ Usage:
   # Launch mode (recommended — called by the launcher):
   python pin-bypass.py --launch "D:\\path\\to\\VALORANT-Win64-Shipping.exe" ^
       --working-dir "D:\\path\\to\\game" ^
-      --patch-delay 5 ^
+      --patch-delay 2 ^
       --env SSL_CERT_FILE=D:\\path\\to\\combined-trust.pem ^
       -- ShooterGame -windowed ...
 
@@ -69,8 +69,14 @@ PROCESS_VM_OPERATION      = 0x0008
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_SYNCHRONIZE       = 0x00100000
 CREATE_SUSPENDED          = 0x00000004
+PAGE_READONLY             = 0x02
 PAGE_READWRITE            = 0x04
+PAGE_EXECUTE_READ         = 0x20
+PAGE_EXECUTE_READWRITE    = 0x40
+PAGE_NOACCESS             = 0x01
+PAGE_GUARD                = 0x100
 TH32CS_SNAPPROCESS        = 0x00000002
+MEM_COMMIT                = 0x1000
 MAX_PATH                  = 260
 WAIT_TIMEOUT              = 0x00000102
 STILL_ACTIVE              = 259
@@ -174,10 +180,21 @@ class PROCESS_BASIC_INFORMATION(ctypes.Structure):
         ("Reserved3",       ctypes.c_void_p),
     ]
 
+class MEMORY_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress",       ctypes.c_void_p),
+        ("AllocationBase",    ctypes.c_void_p),
+        ("AllocationProtect", wt.DWORD),
+        ("RegionSize",        ctypes.c_size_t),
+        ("State",             wt.DWORD),
+        ("Protect",           wt.DWORD),
+        ("Type",              wt.DWORD),
+    ]
+
 # ── Kernel32 / ntdll API ─────────────────────────────────────────────
 
-kernel32 = ctypes.windll.kernel32
-ntdll    = ctypes.windll.ntdll
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+ntdll    = ctypes.WinDLL('ntdll',    use_last_error=True)
 
 kernel32.OpenProcess.restype  = wt.HANDLE
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
@@ -225,6 +242,12 @@ kernel32.Process32Next.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
 kernel32.WaitForSingleObject.restype  = wt.DWORD
 kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 
+kernel32.VirtualQueryEx.restype  = ctypes.c_size_t
+kernel32.VirtualQueryEx.argtypes = [
+    wt.HANDLE, wt.LPVOID, ctypes.POINTER(MEMORY_BASIC_INFORMATION),
+    ctypes.c_size_t,
+]
+
 kernel32.GetExitCodeProcess.restype  = wt.BOOL
 kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
 
@@ -243,6 +266,70 @@ def log(msg):
     print(line)
     sys.stdout.flush()
 
+def query_memory_protection(handle, address):
+    """Query the memory protection of a page. Returns (state, protect) or None."""
+    mbi = MEMORY_BASIC_INFORMATION()
+    result = kernel32.VirtualQueryEx(
+        handle, ctypes.c_void_p(address),
+        ctypes.byref(mbi), ctypes.sizeof(mbi),
+    )
+    if result == 0:
+        return None
+    return mbi.State, mbi.Protect
+
+def ensure_readable(handle, address, size):
+    """
+    Make sure a memory region is readable. If it's PAGE_NOACCESS or
+    PAGE_GUARD, temporarily change it to PAGE_READONLY.
+    Returns the old protection value (to restore later), or None if
+    already readable.
+    """
+    info = query_memory_protection(handle, address)
+    if info is None:
+        log(f"  VirtualQueryEx failed for 0x{address:016X}")
+        return None
+
+    state, protect = info
+    base_prot = protect & 0xFF
+    modifiers  = protect & 0xFF00
+    prot_name = {
+        0x01: "PAGE_NOACCESS", 0x02: "PAGE_READONLY", 0x04: "PAGE_READWRITE",
+        0x08: "PAGE_WRITECOPY", 0x10: "PAGE_EXECUTE", 0x20: "PAGE_EXECUTE_READ",
+        0x40: "PAGE_EXECUTE_READWRITE", 0x80: "PAGE_EXECUTE_WRITECOPY",
+    }.get(base_prot, f"0x{base_prot:02X}")
+    mod_parts = []
+    if modifiers & PAGE_GUARD:   mod_parts.append("PAGE_GUARD")
+    if modifiers & 0x200:        mod_parts.append("PAGE_NOCACHE")
+    if modifiers & 0x400:        mod_parts.append("PAGE_WRITECOMBINE")
+    full_prot = prot_name + ("|" + "|".join(mod_parts) if mod_parts else "")
+    state_name = "MEM_COMMIT" if state == MEM_COMMIT else f"0x{state:04X}"
+    log(f"  Memory at 0x{address:016X}: state={state_name}, protect={full_prot} (raw=0x{protect:04X})")
+
+    if state != MEM_COMMIT:
+        log(f"  Region not committed (state=0x{state:04X})")
+        return None
+
+    # Check if readable: base prot has READ and no PAGE_GUARD modifier
+    readable_flags = (PAGE_READONLY | PAGE_READWRITE |
+                      PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)
+    if (base_prot & readable_flags) and not (modifiers & PAGE_GUARD):
+        log(f"  Region already readable")
+        return None  # already readable
+
+    # Need to change protection to read
+    log(f"  Region not readable (protect={full_prot}), changing to PAGE_READWRITE...")
+    old_protect = wt.DWORD(0)
+    ok = kernel32.VirtualProtectEx(
+        handle, ctypes.c_void_p(address), size,
+        PAGE_READWRITE, ctypes.byref(old_protect),
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        log(f"  VirtualProtectEx failed (error {err})")
+        return None
+    log(f"  Changed protection to PAGE_READWRITE (was 0x{old_protect.value:04X})")
+    return old_protect.value
+
 def read_memory(handle, address, size):
     buf = ctypes.create_string_buffer(size)
     n = ctypes.c_size_t(0)
@@ -250,6 +337,8 @@ def read_memory(handle, address, size):
         handle, ctypes.c_void_p(address), buf, size, ctypes.byref(n)
     )
     if not ok or n.value == 0:
+        err = ctypes.get_last_error()
+        log(f"  ReadProcessMemory failed at 0x{address:016X} (error {err})")
         return None
     return buf.raw[: n.value]
 
@@ -317,76 +406,110 @@ def is_process_alive(handle):
         return False
     return exit_code.value == STILL_ACTIVE
 
-def verify_and_patch(handle, image_base, name, info):
+def try_single_patch(handle, image_base, name, info):
     """
-    Verify the expected bytes are at the known RVA, then apply the
-    targeted byte patch. Returns True on success.
+    Attempt to read, verify, and write a single .rdata patch.
+    Uses multiple strategies: direct WriteProcessMemory first (it
+    internally handles protection changes), then VirtualProtectEx
+    fallback.  Returns True on success.
     """
     addr = image_base + info["rva"]
     find_bytes = info["find"]
     window = info.get("search_window", len(find_bytes) + 16)
 
-    # Read enough to verify the string is there
+    # Strategy 1: Try reading directly first (might be readable)
     data = read_memory(handle, addr, window)
+
     if not data:
-        log(f"  [{name}] SKIP — cannot read 0x{addr:016X}")
-        return False
+        # Strategy 2: Try making it readable with VirtualProtectEx
+        saved_prot = ensure_readable(handle, addr, window)
+        data = read_memory(handle, addr, window)
+        if not data:
+            prot_info = query_memory_protection(handle, addr)
+            if prot_info:
+                state, prot = prot_info
+                log(f"  [{name}] cannot read 0x{addr:016X} (prot=0x{prot:04X})")
+            else:
+                log(f"  [{name}] cannot read 0x{addr:016X} (query failed)")
+            return False
+    else:
+        saved_prot = None
 
     idx = data.find(find_bytes)
     if idx == -1:
         snippet = " ".join(f"{b:02X}" for b in data[:min(32, len(data))])
-        log(f"  [{name}] SKIP — expected bytes not at 0x{addr:016X} (window {window})")
+        log(f"  [{name}] expected bytes not found at 0x{addr:016X}")
         log(f"           Got: {snippet}")
         return False
 
     patch_addr = addr + idx + info["patch_offset"]
     patch_data = info["patch_bytes"]
 
-    # Read what's currently there
+    # Read the original bytes at the patch location
     original = read_memory(handle, patch_addr, len(patch_data))
     if not original:
-        log(f"  [{name}] SKIP — cannot read patch target")
+        log(f"  [{name}] cannot read patch target at 0x{patch_addr:016X}")
         return False
+
+    # Check if already patched
+    if original == patch_data:
+        log(f"  [{name}] already patched at 0x{patch_addr:016X}")
+        return True
 
     orig_hex = " ".join(f"{b:02X}" for b in original)
 
-    # Make writable
-    old_protect = wt.DWORD(0)
-    kernel32.VirtualProtectEx(
-        handle, ctypes.c_void_p(patch_addr), len(patch_data),
-        PAGE_READWRITE, ctypes.byref(old_protect),
-    )
-
-    # Write
+    # Strategy A: Try WriteProcessMemory directly (it should handle
+    # page protection internally according to MSDN)
     ok = write_memory(handle, patch_addr, patch_data)
 
-    # Restore protection
-    kernel32.VirtualProtectEx(
-        handle, ctypes.c_void_p(patch_addr), len(patch_data),
-        old_protect.value, ctypes.byref(old_protect),
-    )
+    if not ok:
+        # Strategy B: Explicitly change protection, then write
+        old_protect = wt.DWORD(0)
+        vpx_ok = kernel32.VirtualProtectEx(
+            handle, ctypes.c_void_p(patch_addr), len(patch_data),
+            PAGE_READWRITE, ctypes.byref(old_protect),
+        )
+        if vpx_ok:
+            ok = write_memory(handle, patch_addr, patch_data)
+            # Restore protection
+            kernel32.VirtualProtectEx(
+                handle, ctypes.c_void_p(patch_addr), len(patch_data),
+                old_protect.value, ctypes.byref(old_protect),
+            )
+        else:
+            # Strategy C: Try PAGE_EXECUTE_READWRITE in case the region
+            # is mapped as executable
+            vpx_ok = kernel32.VirtualProtectEx(
+                handle, ctypes.c_void_p(patch_addr), len(patch_data),
+                PAGE_EXECUTE_READWRITE, ctypes.byref(old_protect),
+            )
+            if vpx_ok:
+                ok = write_memory(handle, patch_addr, patch_data)
+                kernel32.VirtualProtectEx(
+                    handle, ctypes.c_void_p(patch_addr), len(patch_data),
+                    old_protect.value, ctypes.byref(old_protect),
+                )
 
     if ok:
         verify = read_memory(handle, patch_addr, len(patch_data))
         if verify == patch_data:
             new_hex = " ".join(f"{b:02X}" for b in patch_data)
             log(f"  [{name}] PATCHED 0x{patch_addr:016X}  {orig_hex} -> {new_hex}")
-            log(f"           ({info['description']})")
             return True
         else:
-            log(f"  [{name}] FAIL — write succeeded but verify mismatch")
+            log(f"  [{name}] write appeared to succeed but verify mismatch")
     else:
         err = ctypes.get_last_error()
-        log(f"  [{name}] FAIL — WriteProcessMemory error {err}")
+        log(f"  [{name}] write FAILED at 0x{patch_addr:016X} (error {err})")
+
     return False
 
 
 def apply_all_patches(handle, image_base):
     """Apply every .rdata patch. Returns count of successes."""
-    log("Applying .rdata patches to disable certificate pin checking...")
     ok = 0
     for name, info in RDATA_PATCHES.items():
-        if verify_and_patch(handle, image_base, name, info):
+        if try_single_patch(handle, image_base, name, info):
             ok += 1
     return ok
 
@@ -395,15 +518,25 @@ def apply_all_patches(handle, image_base):
 
 def run_launch_mode(exe_path, game_args, working_dir, env_vars, patch_delay, keep_alive):
     """
-    Launch the game normally, wait for packman to finish its integrity
-    check, THEN patch .rdata.
+    Launch the game normally, then use a window-scanning strategy to
+    find the timing gap between packman finishing its integrity check
+    and Vanguard's kernel driver locking down memory protection.
 
-    v3 key insight: Vanguard's packman integrity-checks .rdata during
-    its unpack sequence (~1-3 seconds after launch). If we patch before
-    packman finishes, it detects the modifications and crashes the
-    process. By waiting a few seconds, we let packman complete its
-    checks, then patch before FSslModule::Init reads PinnedPublicKeys
-    (~10-15+ seconds into startup).
+    v3.1 Strategy -- polling window finder:
+      Vanguard progression after launch:
+        t=0-2s : packman unpacks .text, integrity-checks .rdata
+                 (pages are PAGE_READWRITE, writes work but integrity
+                 check will catch modifications and crash the process)
+        t=2-4s : integrity check done; pages transition to PAGE_READONLY
+                 (this is our TARGET WINDOW -- packman is done checking
+                 but kernel driver may not be blocking writes yet)
+        t=4-6s+: kernel driver blocks VirtualProtectEx from external
+                 processes, then sets pages to PAGE_NOACCESS
+
+      The patcher polls every 200ms starting at --patch-delay (default
+      2s).  On each poll it tries WriteProcessMemory directly (MSDN
+      says it handles protection internally).  If the write works and
+      the game doesn't crash, we found the window.
 
     Returns (PID, patch_count).
     """
@@ -432,7 +565,7 @@ def run_launch_mode(exe_path, game_args, working_dir, env_vars, patch_delay, kee
         ctypes.create_unicode_buffer(cmd_line),
         None, None,       # security attrs
         False,            # inherit handles
-        0,                # normal launch — no CREATE_SUSPENDED
+        0,                # normal launch -- no CREATE_SUSPENDED
         None,             # inherit environment
         working_dir,
         ctypes.byref(si),
@@ -444,56 +577,105 @@ def run_launch_mode(exe_path, game_args, working_dir, env_vars, patch_delay, kee
         sys.exit(1)
 
     pid = pi.dwProcessId
-    log(f"Game launched — PID {pid}")
+    log(f"Game launched -- PID {pid}")
 
     patched = 0
     try:
-        # ── WAIT for packman to finish integrity checks ──────────────
-        log(f"Waiting {patch_delay}s for packman to finish integrity checks...")
+        # ── Initial delay: let packman START its integrity check ─────
+        log(f"Initial wait {patch_delay}s before starting patch attempts...")
         for i in range(patch_delay):
             time.sleep(1)
             if not is_process_alive(pi.hProcess):
                 log(f"ERROR: Game process died during packman init (after {i+1}s)")
-                log("       This may mean Vanguard's anti-tamper killed the process.")
-                log("       Try increasing --patch-delay.")
                 sys.exit(1)
-            log(f"  ... {i+1}/{patch_delay}s — process alive")
-
-        log("Packman should be done. Patching .rdata now...")
-        log("")
+            log(f"  ... {i+1}/{patch_delay}s -- process alive")
 
         # Read image base from the PEB
         image_base = get_image_base_from_peb(pi.hProcess)
         if not image_base:
             log("ERROR: Could not read image base from PEB")
-        else:
-            log(f"Image base: 0x{image_base:016X}")
+            sys.exit(1)
 
-            # Apply patches — single attempt should work now that
-            # packman has finished its integrity checks
-            patched = apply_all_patches(pi.hProcess, image_base)
+        log(f"Image base: 0x{image_base:016X}")
 
-            if patched < 2:
-                # Retry once more after a short delay just in case
-                log(f"Only {patched} patches applied, retrying in 500ms...")
-                time.sleep(0.5)
-                if is_process_alive(pi.hProcess):
-                    patched = apply_all_patches(pi.hProcess, image_base)
+        # ── Polling window finder ────────────────────────────────────
+        # Try to patch every 200ms for up to 10 seconds.
+        # Log page protection on each attempt to map the timeline.
+        poll_interval = 0.2   # seconds between attempts
+        max_poll_time = 10.0  # give up after this many seconds of polling
+        elapsed = 0.0
+        attempt = 0
+        total_patches = len(RDATA_PATCHES)
+        patched_set = set()   # names of patches that succeeded
+
+        # Use the first patch target as a sentinel to log protection changes
+        sentinel_name = list(RDATA_PATCHES.keys())[0]
+        sentinel_addr = image_base + RDATA_PATCHES[sentinel_name]["rva"]
+        last_prot_logged = None
+
+        log(f"")
+        log(f"Starting patch polling (every {int(poll_interval*1000)}ms, max {max_poll_time}s)...")
+
+        while elapsed < max_poll_time and len(patched_set) < total_patches:
+            if not is_process_alive(pi.hProcess):
+                log(f"  Game process died at t+{patch_delay + elapsed:.1f}s")
+                if len(patched_set) > 0:
+                    log(f"  Patches applied before crash: {', '.join(patched_set)}")
+                    log(f"  Packman likely caught the modification -- need longer initial delay")
+                sys.exit(1)
+
+            attempt += 1
+
+            # Log protection changes (only when they change, to reduce noise)
+            prot_info = query_memory_protection(pi.hProcess, sentinel_addr)
+            if prot_info:
+                state, prot = prot_info
+                if prot != last_prot_logged:
+                    base_prot = prot & 0xFF
+                    pname = {
+                        0x01: "NOACCESS", 0x02: "READONLY", 0x04: "READWRITE",
+                        0x08: "WRITECOPY", 0x20: "EXECUTE_READ",
+                        0x40: "EXECUTE_READWRITE",
+                    }.get(base_prot, f"0x{base_prot:02X}")
+                    guard = " | GUARD" if prot & PAGE_GUARD else ""
+                    log(f"  [{elapsed:.1f}s] .rdata protection: {pname}{guard} (raw=0x{prot:04X})")
+                    last_prot_logged = prot
+
+            # Try to apply any remaining patches
+            for name, info in RDATA_PATCHES.items():
+                if name in patched_set:
+                    continue
+                if try_single_patch(pi.hProcess, image_base, name, info):
+                    patched_set.add(name)
+                    log(f"  [{elapsed:.1f}s] ++ {name} patched successfully!")
+
+            if len(patched_set) == total_patches:
+                break
+
+            time.sleep(poll_interval)
+            elapsed += poll_interval
+
+        patched = len(patched_set)
 
         log("")
         if patched > 0:
-            log(f"SUCCESS — {patched}/{len(RDATA_PATCHES)} patches applied")
+            log(f"SUCCESS -- {patched}/{total_patches} patches applied")
+            if patched < total_patches:
+                missing = [n for n in RDATA_PATCHES if n not in patched_set]
+                log(f"  Missing: {', '.join(missing)}")
         else:
-            log("WARNING — no patches applied; pin bypass may not work")
+            log(f"WARNING -- no patches applied after {attempt} attempts over {elapsed:.1f}s")
+            log(f"  Vanguard's kernel driver is blocking all write attempts.")
 
         # Verify process survived the patching
         time.sleep(1)
         if is_process_alive(pi.hProcess):
-            log("Game process is still alive after patching — packman did NOT crash it!")
+            log("Game process is still alive after patching -- packman did NOT crash it!")
         else:
-            log("ERROR: Game process died immediately after patching!")
-            log("       Packman may still be checking .rdata.")
-            log("       Try increasing --patch-delay (current: {})".format(patch_delay))
+            log("ERROR: Game process died after patching!")
+            if patched > 0:
+                log("       Packman likely detected the modifications.")
+                log(f"       Try increasing --patch-delay (current: {patch_delay})")
             sys.exit(1)
 
         # ── Keep-alive: stay resident so the launcher can find the game ──
@@ -531,8 +713,8 @@ def run_attach_mode(wait_timeout, poll_interval):
         sys.exit(1)
 
     log(f"Found PID {pid}")
-    access = (PROCESS_VM_READ | PROCESS_VM_WRITE |
-              PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION)
+    PROCESS_ALL_ACCESS = 0x001FFFFF
+    access = PROCESS_ALL_ACCESS
     handle = kernel32.OpenProcess(access, False, pid)
     if not handle:
         log("ERROR: OpenProcess failed — run as Administrator")
@@ -573,9 +755,10 @@ def main():
     )
     parser.add_argument("--working-dir", default=None)
     parser.add_argument(
-        "--patch-delay", type=int, default=5,
-        help="Seconds to wait after launch before patching (default: 5). "
-             "Lets packman finish its .rdata integrity check.",
+        "--patch-delay", type=int, default=2,
+        help="Seconds to wait after launch before polling (default: 2). "
+             "Lets packman start its .rdata integrity check before we begin "
+             "scanning for the write window.",
     )
     parser.add_argument(
         "--keep-alive", type=int, default=10,

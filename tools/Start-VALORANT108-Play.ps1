@@ -193,14 +193,14 @@ if ($SkipPinBypass) {
     Write-Host ("  patcher log: " + $pinLog) -ForegroundColor DarkGray
 
     # Build the patcher command.  --launch tells it to create the game process.
-    # --patch-delay 5 waits 5s for packman to finish integrity checks.
+    # --patch-delay 2 waits 2s before starting to poll for the write window.
     # --keep-alive 10 keeps patcher alive 10s so we can find the game PID.
     # Everything after "--" is forwarded as game arguments.
     $patcherArgs = @(
         '-3.13', ('"' + $pinBypass + '"'),
         '--launch', ('"' + $shipping + '"'),
         '--working-dir', ('"' + $GameRoot + '"'),
-        '--patch-delay', '5',
+        '--patch-delay', '2',
         '--keep-alive', '10',
         '--env', ('"SSL_CERT_FILE=' + $trustBundle + '"'),
         '--'

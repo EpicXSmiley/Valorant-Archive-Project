@@ -118,3 +118,87 @@ boundary.
 **Fix**: Added a `search_window` parameter to the patcher's verify-and-patch
 function. The separator patch now searches a 32-byte window around the expected
 RVA instead of checking the exact offset.
+
+---
+
+## Bug 9 -- Pin Bypass v2.1 Crash (Packman Integrity Check During Normal Startup)
+
+**Symptom**: v2.1 launched normally (no `CREATE_SUSPENDED`), all 3 `.rdata`
+patches applied within ~100ms of CreateProcessW, but the game crashed ~1-3
+seconds later with the same "System Error" dialog.
+
+**Root Cause**: packman also runs its `.rdata` integrity check during normal
+startup -- not just when the process is created suspended.  The check occurs
+~1-3 seconds after launch, detecting the modifications.
+
+**Fix**: v3 delays patching by a configurable amount (initially 5 seconds)
+to let packman finish its integrity check before modifying `.rdata`.
+
+---
+
+## Bug 10 -- Em Dash Encoding in PowerShell Script
+
+**Symptom**: `Start-VALORANT108-Play.ps1` threw parse errors:
+`Unexpected token 'if'` and `Missing '(' after 'if'` at line 253.  The error
+messages showed `a` followed by garbage characters.
+
+**Root Cause**: Unicode em dashes (U+2014) in comments and strings were being
+rendered as the 3-byte UTF-8 sequence `\xE2\x80\x94` by some editors/terminals,
+which PowerShell's parser interpreted as `a\x80\x94` -- breaking the token
+stream.
+
+**Fix**: Replaced all em dashes with ASCII hyphens (`--`) throughout the
+PowerShell script.
+
+---
+
+## Bug 11 -- ctypes.get_last_error() Always Returning 0
+
+**Symptom**: Pin bypass patcher reported `error 0` for all failed
+`VirtualProtectEx` and `ReadProcessMemory` calls, making it impossible to
+diagnose why writes were failing.
+
+**Root Cause**: `kernel32` was loaded with `ctypes.windll.kernel32` instead of
+`ctypes.WinDLL('kernel32', use_last_error=True)`.  Without `use_last_error`,
+ctypes doesn't capture the Win32 error code from each call, and
+`ctypes.get_last_error()` returns whatever was left over from Python's own
+internal calls (usually 0).
+
+**Fix**: Changed both kernel32 and ntdll loading to use
+`ctypes.WinDLL('...', use_last_error=True)`.  This immediately revealed the
+real error codes: 87 (ERROR_INVALID_PARAMETER) for blocked writes and 299
+(ERROR_PARTIAL_COPY) for blocked reads.
+
+---
+
+## Bug 12 -- v3 ReadProcessMemory Fails After 5s Delay
+
+**Symptom**: After waiting 5 seconds for packman, all 3 patch targets returned
+"cannot read" with error 998 (ERROR_NOACCESS).  The game process was alive.
+
+**Root Cause**: packman changed memory protection on `.rdata` pages after its
+integrity check completed.  With a 5-second delay, the pages had already been
+locked down.  `VirtualProtectEx` to restore readability was silently blocked by
+Vanguard's kernel driver.
+
+**Fix**: v3.1 reduced the initial delay to 2 seconds and added 10 seconds of
+polling at 200ms intervals, with proper error reporting to map the full
+protection timeline.
+
+---
+
+## Current Blocker -- Vanguard Kernel Driver Blocks All External Writes
+
+**Not a bug** -- this is Vanguard's intended anti-tamper behavior.
+
+**Finding**: v3.1's polling run confirmed that from t=2s onward, the kernel
+driver blocks all `WriteProcessMemory` and `VirtualProtectEx` calls from
+external processes, returning error 87 (ERROR_INVALID_PARAMETER) consistently
+across 51 attempts over 10 seconds.  Pages remain PAGE_READONLY throughout.
+
+Combined with the integrity check (which catches writes before t=2s), there is
+no timing window for external process memory modification.
+
+**Next step**: A fundamentally different approach is needed.  See
+[vanguard-analysis.md](vanguard-analysis.md) for detailed analysis and
+alternative strategies.

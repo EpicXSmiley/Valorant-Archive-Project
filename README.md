@@ -6,7 +6,7 @@ backend server.
 
 ## Approved by Riot Employee GamerDoc who fully supported this project to keep old Valorant from being lost media.
 
-**This is strictly for preservation** — no game files are distributed, no live
+**This is strictly for preservation** -- no game files are distributed, no live
 Riot services are contacted, and nothing here is usable against modern VALORANT
 builds.
 
@@ -31,34 +31,34 @@ run (30-day expiry, v07 chain).
 ## Architecture
 
 ```
-┌────────────────────────────────────┐
-│  VALORANT-Win64-Shipping.exe       │  Archived 1.08 client (not distributed)
-│  (UE4 + libcurl/7.55.1-DEV)       │
-└──────┬────────┬────────┬───────────┘
-       │        │        │
-   TLS trust    │   Pin bypass
-   (3 paths)    │   (.rdata patch)
-       │        │        │
-┌──────▼────────▼────────▼───────────┐
-│          Local Backend             │  backend.py — single Python process
-│  ┌──────────┐ ┌──────────────────┐ │
-│  │ Remoting │ │ Game Services    │ │
-│  │  :8888   │ │  :8890 (~35 ep) │ │
-│  └──────────┘ └──────────────────┘ │
-│  ┌──────────────────┐ ┌──────────┐ │
-│  │ Config Endpoint  │ │ Stage    │ │
-│  │ 127.0.0.2:443    │ │ Auth 443 │ │
-│  └──────────────────┘ └──────────┘ │
-└────────────────────────────────────┘
++-----------------------------------------+
+|  VALORANT-Win64-Shipping.exe            |  Archived 1.08 client (not distributed)
+|  (UE4 + libcurl/7.55.1-DEV)            |
++------+--------+--------+---------------+
+       |        |        |
+   TLS trust    |   Pin bypass
+   (3 paths)    |   (.rdata patch)
+       |        |        |
++------v--------v--------v---------------+
+|          Local Backend                  |  backend.py -- single Python process
+|  +----------+ +--------------------+   |
+|  | Remoting | | Game Services      |   |
+|  |  :8888   | |  :8890 (~35 ep)    |   |
+|  +----------+ +--------------------+   |
+|  +--------------------+ +----------+   |
+|  | Config Endpoint    | | Stage    |   |
+|  | 127.0.0.2:443      | | Auth 443 |   |
+|  +--------------------+ +----------+   |
++-----------------------------------------+
 ```
 
 ## TLS Trust Chain
 
-The client has three independent TLS trust paths — all three must work:
+The client has three independent TLS trust paths -- all three must work:
 
-1. **libcurl / OpenSSL** — `cacert.pem` and `SSL_CERT_FILE` env var
-2. **UE4 FSslModule** — `Engine\Content\Certificates\cacert.pem`
-3. **Certificate Pinning** — SPKI SHA-256 hashes for `*.a.pvp.net` compiled
+1. **libcurl / OpenSSL** -- `cacert.pem` and `SSL_CERT_FILE` env var
+2. **UE4 FSslModule** -- `Engine\Content\Certificates\cacert.pem`
+3. **Certificate Pinning** -- SPKI SHA-256 hashes for `*.a.pvp.net` compiled
    into the binary (requires runtime `.rdata` patching to bypass)
 
 ## Certificate Pin Bypass
@@ -66,42 +66,64 @@ The client has three independent TLS trust paths — all three must work:
 The 1.08 client pins public keys for `*.a.pvp.net` domains.  Since we serve
 from a local CA, the pins don't match and the SSL handshake fails.
 
-**pin-bypass.py v2.1** handles this by patching three `.rdata` strings at known
-RVAs immediately after launching the game process:
+**pin-bypass.py v3.1** uses a polling strategy to find a timing window for
+patching three `.rdata` strings at known RVAs after the game launches:
 
 | Target | Section | What it does |
 |---|---|---|
-| `PinnedPublicKeys` (UTF-16LE) | `.rdata` | Nulls the first wchar → UE4 can't load pin config → pin check skipped |
-| `sha256//` prefix (ASCII) | `.rdata` | Changes to `sha257//` → curl rejects all pin entries as invalid format |
+| `PinnedPublicKeys` (UTF-16LE) | `.rdata` | Nulls the first wchar -- UE4 can't load pin config -- pin check skipped |
+| `sha256//` prefix (ASCII) | `.rdata` | Changes to `sha257//` -- curl rejects all pin entries as invalid format |
 | `;sha256//` separator (ASCII) | `.rdata` | Same treatment for the multi-pin separator |
 
-### Why not `CREATE_SUSPENDED`?
+### Current Status: Blocked by Vanguard Kernel Driver
 
-v2 tried creating the game process suspended and patching before any code ran.
-Vanguard's packer (`stub.dll` / `packman`) integrity-checks `.rdata` during
-unpack and crashes the process.  v2.1 launches normally and patches within
-milliseconds — well before UE4's `FSslModule::Init` reads the pin config.
+After extensive testing (v1 through v3.1), we've confirmed that **Vanguard's
+kernel driver blocks all external memory writes to the game process** at every
+timing point.  See [docs/vanguard-analysis.md](docs/vanguard-analysis.md) for
+the full technical analysis and next steps.
 
-### Why not patch `.text`?
+The game **does boot successfully** to the VAL 29 error screen (agent select
+background visible), confirming the backend is working -- the remaining blocker
+is purely the certificate pin bypass.
 
-Vanguard encrypts the entire `.text` section and decrypts pages lazily (on
-demand).  An external process can't read the SSL verify callback code until the
-game itself executes that code path — at which point it's too late because the
-config fetch has already failed.  Patching `.rdata` strings avoids this entirely.
+### Version History
+
+| Version | Strategy | Outcome |
+|---|---|---|
+| v1 | Scan `.text` for LEA references at runtime | Failed -- Vanguard encrypts `.text` lazily |
+| v2 | `CREATE_SUSPENDED` + patch `.rdata` before resume | Crashed -- packman integrity-checks `.rdata` |
+| v2.1 | Normal launch + immediate `.rdata` patch | Patches apply but game crashes ~1-3s later (integrity check during normal startup) |
+| v3 | Normal launch + 5s delay, then patch | `.rdata` pages unreadable after delay (PAGE_NOACCESS) |
+| v3.1 | Normal launch + 2s delay + 10s polling every 200ms | Pages readable (PAGE_READONLY), but all 51 write attempts fail with error 87 -- kernel driver blocks WriteProcessMemory |
+
+### Why each approach fails
+
+- **Can't patch `.text`**: Vanguard encrypts it; pages decrypt lazily on demand
+- **Can't use `CREATE_SUSPENDED`**: packman integrity-checks `.rdata` during unpack and crashes on modification
+- **Can't patch immediately**: packman also runs during normal startup; patches are detected within 1-3 seconds
+- **Can't patch after delay**: Vanguard's kernel driver intercepts `NtProtectVirtualMemory` at the kernel level, blocking both `VirtualProtectEx` and `WriteProcessMemory` from external processes (error 87 = `ERROR_INVALID_PARAMETER`)
+
+### Next Approaches to Explore
+
+1. **DLL proxy/hijack** -- place a custom DLL that the game loads; patch `.rdata` from INSIDE the process where `VirtualProtect` (internal, not cross-process) may not be blocked
+2. **Disk patching** -- modify the `.exe` on disk + patch `stub.dll` to skip the packman integrity check
+3. **Network-level interception** -- local HTTPS proxy that terminates TLS before it reaches the game's pinned connection
+4. **Import table hooking** -- modify `stub.dll`'s import table to load a custom DLL that runs before the game's main code
 
 ## Repository Structure
 
 ```
-├── README.md                   This file
-├── server/
-│   └── backend.py              Local backend server (all 4 listeners)
-├── tools/
-│   ├── pin-bypass.py           Certificate pin bypass patcher (v2.1)
-│   └── Start-VALORANT108-Play.ps1  Launcher script (v5.0)
-└── docs/
-    ├── version-history.md      Version timeline notes
-    ├── pe-analysis.md          PE binary analysis findings
-    └── bugs-fixed.md           Bugs encountered and resolved
++-- README.md                      This file
++-- server/
+|   +-- backend.py                 Local backend server (all 4 listeners)
++-- tools/
+|   +-- pin-bypass.py              Certificate pin bypass patcher (v3.1)
+|   +-- Start-VALORANT108-Play.ps1 Launcher script (v6.0)
++-- docs/
+    +-- vanguard-analysis.md       Deep dive into Vanguard's anti-tamper
+    +-- pe-analysis.md             PE binary analysis findings
+    +-- bugs-fixed.md              Bugs encountered and resolved
+    +-- version-history.md         Version timeline notes
 ```
 
 ## Requirements
@@ -109,7 +131,7 @@ config fetch has already failed.  Patching `.rdata` strings avoids this entirely
 - Windows 10/11 (the archived client is Windows-only)
 - Python 3.10+ (tested with 3.13)
 - Administrator PowerShell (for hosts file editing and process access)
-- The archived VALORANT 1.08 client (not provided — obtain your own archive)
+- The archived VALORANT 1.08 client (not provided -- obtain your own archive)
 
 ## Quick Start
 
@@ -138,10 +160,11 @@ trust bundle verification, pin bypass, and game log monitoring.
 - Config endpoint passes the binary's string validation (`https://shared.*.a.pvp.net`) and serves the Collapsed config map
 - All ~35 game service endpoints return valid fixture responses
 - Launcher handles full lifecycle including hosts cleanup
+- Game boots successfully to the platform connection screen (VAL 29 error)
 
-### In Progress
-- Certificate pin bypass (`.rdata` patching approach — v2.1 testing)
-- Reaching the main menu (`loopState` → `MENUS`)
+### Remaining Blocker
+- Certificate pin bypass -- external memory patching blocked by Vanguard's kernel driver at all timing points
+- Need alternative approach (DLL injection, disk patching, or network interception)
 
 ## Legal
 

@@ -18,7 +18,7 @@
 param(
     [string]$GameRoot = 'D:\ValorantPrivate\VALORANT-1.08 Clean',
     [switch]$KeepHosts,   # leave the hosts entries in place after exit (default: remove the ones we added)
-    [switch]$SkipPinBypass # skip the pin bypass (for testing — game will fail config fetch)
+    [switch]$SkipPinBypass # skip the pin bypass (for testing - game will fail config fetch)
 )
 $ErrorActionPreference = 'Stop'
 $root      = $PSScriptRoot
@@ -230,7 +230,7 @@ if ($SkipPinBypass) {
     }
 
     # The patcher already launched the game and kept it alive for --keep-alive seconds.
-    # Find the game process now — it should still be running.
+    # Find the game process now - it should still be running.
     $gamePIDs = Get-ArchivedClient
     if ($gamePIDs.Count -eq 0) {
         # The patcher may have failed to launch the game at all
@@ -250,7 +250,7 @@ if ($SkipPinBypass) {
                     Write-Host "  Found game via PID from patcher log: $directPID" -ForegroundColor DarkGray
                     $proc = $directProc
                 } else {
-                    throw "Game process (PID $directPID from patcher) has already exited. The game likely crashed after patching. Check pin-bypass.log — if it says 'died immediately after patching', try increasing --patch-delay."
+                    throw "Game process (PID $directPID from patcher) has already exited. The game likely crashed after patching. Check pin-bypass.log - if it says 'died immediately after patching', try increasing --patch-delay."
                 }
             } else {
                 throw 'Game process not found after patcher ran. Check pin-bypass.log.'
@@ -279,7 +279,7 @@ try {
             if (-not $sawConfig  -and $t -match 'Config_FetchConfig.*Response Code: \[200\]') {
                 $sawConfig = $true;  Write-Host '  >> config fetched (200).' -ForegroundColor Green }
             if (-not $sawSession -and $t -match 'loopState.*MENUS|/session/v1/sessions') {
-                $sawSession = $true; Write-Host '  >> session service reached — MENU GOAL!' -ForegroundColor Green }
+                $sawSession = $true; Write-Host '  >> session service reached - MENU GOAL!' -ForegroundColor Green }
         }
     }
 } finally {
